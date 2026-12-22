@@ -16,6 +16,7 @@
  */
 
 import type { DataProvider, GetListParams, GetListResult, ProviderCapabilities } from '@zodal/store';
+import { notFound } from './not-found.js';
 import { defaultQuery } from './query.js';
 
 export interface IndexedDBProviderOptions {
@@ -144,7 +145,7 @@ export function createIndexedDBProvider<T extends Record<string, any>>(options: 
 
     async getOne(id: string): Promise<T> {
       const item = await inTx('readonly', (s) => promisify(s.get(id) as IDBRequest<T | undefined>));
-      if (item === undefined) throw new Error(`Item not found: ${id}`);
+      if (item === undefined) throw notFound(id);
       return item;
     },
 
@@ -158,7 +159,7 @@ export function createIndexedDBProvider<T extends Record<string, any>>(options: 
     async update(id: string, data: Partial<T>): Promise<T> {
       return inTx('readwrite', async (s) => {
         const existing = (await promisify(s.get(id))) as T | undefined;
-        if (existing === undefined) throw new Error(`Item not found: ${id}`);
+        if (existing === undefined) throw notFound(id);
         const next = { ...existing, ...data, [idField]: existing[idField] } as T;
         await promisify(s.put(next));
         return { ...next };
@@ -181,7 +182,7 @@ export function createIndexedDBProvider<T extends Record<string, any>>(options: 
 
     async delete(id: string): Promise<void> {
       await inTx('readwrite', async (s) => {
-        if ((await promisify(s.count(id))) === 0) throw new Error(`Item not found: ${id}`);
+        if ((await promisify(s.count(id))) === 0) throw notFound(id);
         await promisify(s.delete(id));
       });
     },
