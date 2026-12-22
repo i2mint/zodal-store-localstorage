@@ -8,6 +8,7 @@
  */
 
 import type { DataProvider, GetListParams, GetListResult, ProviderCapabilities } from '@zodal/store';
+import { notFound } from './not-found.js';
 import { CorruptStorageError, StorageQuotaError, isQuotaExceededError } from './storage-errors.js';
 import { createMemoryStorage, createStatusChannel, probeLocalStorage } from './storage-area.js';
 import type { StorageLike, StorageStatus } from './storage-area.js';
@@ -236,7 +237,7 @@ export function createLocalCollection<T extends Record<string, any>>(
     async getOne(id: string): Promise<T> {
       const items = readItems();
       const item = items.find(i => getItemId(i) === id);
-      if (!item) throw new Error(`Item not found: ${id}`);
+      if (!item) throw notFound(id);
       return { ...item };
     },
 
@@ -260,7 +261,7 @@ export function createLocalCollection<T extends Record<string, any>>(
     async update(id: string, data: Partial<T>): Promise<T> {
       const items = readItems();
       const index = items.findIndex(i => getItemId(i) === id);
-      if (index === -1) throw new Error(`Item not found: ${id}`);
+      if (index === -1) throw notFound(id);
       items[index] = { ...items[index], ...data };
       writeItems(items);
       return { ...items[index] };
@@ -283,7 +284,7 @@ export function createLocalCollection<T extends Record<string, any>>(
     async delete(id: string): Promise<void> {
       const items = readItems();
       const index = items.findIndex(i => getItemId(i) === id);
-      if (index === -1) throw new Error(`Item not found: ${id}`);
+      if (index === -1) throw notFound(id);
       items.splice(index, 1);
       writeItems(items);
     },
@@ -334,7 +335,7 @@ export function createLocalCollection<T extends Record<string, any>>(
     // is stored. Read, compare and write happen in one synchronous step within this tab.
     async getVersioned(id: string): Promise<{ item: T; version: string }> {
       const item = readItems().find((i) => getItemId(i) === id);
-      if (!item) throw new Error(`Item not found: ${id}`);
+      if (!item) throw notFound(id);
       return { item: { ...item }, version: contentVersion(item) };
     },
 
