@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto';
 import { describe, it, expect } from 'vitest';
-import { createBrowserBifurcatedProvider, createIndexedDBProvider, createLocalStorageProvider, createMemoryStorage } from '../src/index.js';
+import { createIndexedDBProvider, createLocalStorageProvider, createMemoryStorage } from '../src/index.js';
 import { createLocalStorageProvider as createLite } from '../src/lite.js';
 
 type Row = { id: string; name: string };
