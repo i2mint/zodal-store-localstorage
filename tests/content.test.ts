@@ -158,6 +158,50 @@ describe('browser bifurcated provider: a failure of the content store', () => {
     await expect(p.delete('gone')).rejects.toMatchObject({ name: 'NotFound' });
   });
 
+  it('the error of a write done in part has the reasons, and the name, code and fields of its cause (#21)', async () => {
+    const p = await make();
+    const root = new Error('disk');
+    const refuse = (cause: Error) => vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw cause; });
+    const failure = (call: Promise<unknown>) => call.then(() => undefined, (error: any) => error);
+
+    const denied = new DOMException('no access', 'SecurityError');
+    const first = refuse(denied);
+    const domError = await failure(p.delete('b'));
+    expect(domError).toMatchObject({ message: 'Item b was not deleted, but any content it had was: no access', name: 'SecurityError', code: 18 });
+    expect(domError.cause).toBe(denied);
+    first.mockRestore();
+
+    const wrapped = Object.assign(new TypeError('refused'), { status: 507, cause: root });
+    const second = refuse(wrapped);
+    const error = await failure(p.delete('a'));
+    expect(error).toMatchObject({ name: 'TypeError', status: 507 });
+    expect(error.cause).toBe(wrapped); // not what is behind it
+    second.mockRestore();
+
+    const third = refuse({ message: 'plain', code: 7 } as never); // an object whose message is a field like the others
+    expect(await failure(p.delete('a'))).toMatchObject({ message: 'Item a was not deleted, but any content it had was: plain', code: 7 });
+    third.mockRestore();
+
+    failCommitOf('too big');
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key === 'docs' && !value.includes('"C"')) throw new Error('undo refused');
+      return setItem.call(this, key, value);
+    });
+    expect((await failure(p.create({ id: 'c', title: 'C', body: 'too big' })))?.message).toMatch(/could not be deleted again \(undo refused\): ./);
+  });
+
+  it('content without an item goes with the item that is made for it and deleted (#21)', async () => {
+    const p = await make();
+    await p.create({ id: 'c', title: 'C', body: 'left' });
+    localStorage.setItem('docs', JSON.stringify(JSON.parse(localStorage.getItem('docs')!).filter((row: any) => row.id !== 'c')));
+    await expect(p.delete('c')).rejects.toMatchObject({ name: 'NotFound' });
+    expect(await p.getContent!('c', 'body')).toBe('left');
+    await p.create({ id: 'c', title: 'C' });
+    await p.delete('c');
+    expect(await p.getContent!('c', 'body')).toBeUndefined();
+  });
+
   it('refuses to change the id of an item, whose content would stay behind', async () => {
     const p = await make();
     await expect(p.update('a', { ...(await p.getOne('a')), id: 'c' })).rejects.toThrow(/Cannot change the id/);

@@ -118,12 +118,19 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
   }
 
   const isNotFound = (error: unknown) => (error as { name?: unknown } | null)?.name === 'NotFound';
-  const reasonOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+  /** Told by its shape: a `DOMException` is not an `Error` everywhere (in jsdom, or from another frame). */
+  const isErrorLike = (error: unknown): error is Error & { code?: unknown } => typeof (error as Error | null)?.message === 'string';
+  const reasonOf = (error: unknown) => (isErrorLike(error) ? error.message : String(error));
 
-  /** The error of a write that was done in part: `message` says what, then why. It keeps the name and fields of its cause. */
+  /**
+   * The error of a write that was done in part: `message` says what, then why. It keeps the name, the `code` (not a
+   * field of its own in a `DOMException`) and the own fields of its cause; all the rest is on `cause`.
+   */
   function halfDone(message: string, cause: unknown): Error {
-    const { name } = cause instanceof Error ? cause : { name: 'Error' };
-    return Object.assign(new Error(`${message}: ${reasonOf(cause)}`, { cause }), cause instanceof Error ? { ...cause } : {}, { name });
+    const error = new Error(`${message}: ${reasonOf(cause)}`, { cause });
+    if (!isErrorLike(cause)) return error;
+    const { name = 'Error', code } = cause;
+    return Object.assign(error, cause, code === undefined ? {} : { code }, { name, message: error.message, cause }); // last: the cause may have these as fields
   }
 
   /**
