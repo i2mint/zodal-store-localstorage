@@ -5,6 +5,13 @@
  *   - Metadata in localStorage (small, JSON, queryable by zodal)
  *   - Content in IndexedDB (larger binary objects, Blob/ArrayBuffer support)
  *
+ * The two stores share no transaction, and a failure of either is never passed over: `create` takes back
+ * what it wrote, and `delete` deletes the content first, so when that fails the item stays and the call
+ * can be repeated. Content left behind would go to a later item with the same id.
+ *
+ * These are the rules of `createBifurcatedProvider` of `@zodal/store` 0.3. The 0.2 versions this package
+ * accepts lack them, so it is not built on it yet.
+ *
  * @example
  * ```typescript
  * const provider = createBrowserBifurcatedProvider({
@@ -27,6 +34,7 @@ interface ContentRef {
   mimeType?: string;
   size?: number;
 }
+import { contentToWrite } from './content-refs.js';
 import { createLocalStorageProvider } from './full.js';
 import type { LocalStorageProviderOptions } from './provider.js';
 import { createIndexedDBContentProvider } from './indexeddb-content-provider.js';
@@ -48,6 +56,12 @@ export interface BrowserBifurcatedOptions {
   listStrategy?: 'reference' | 'omit';
   /** What to do when the metadata key holds unreadable text. See `LocalStorageProviderOptions.onCorrupt`. */
   onCorrupt?: LocalStorageProviderOptions['onCorrupt'];
+}
+
+/** Wait for all of `tasks`, then reject with the first failure, if any: nothing is still being written by then. */
+async function allDone<R>(tasks: Promise<R>[]): Promise<R[]> {
+  await Promise.allSettled(tasks);
+  return Promise.all(tasks);
 }
 
 export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
@@ -101,11 +115,23 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
     return { meta, content };
   }
 
-  /** The subset of `ids` that name a stored item, in the given order. */
+  /**
+   * Undo a create whose content failed. Returns the error to throw: `cause`, or what could not be undone
+   * too. No item had this id (the metadata provider took the create), so content under it belongs to none.
+   */
+  async function takeBack(id: string, cause: unknown): Promise<unknown> {
+    const undone = await Promise.allSettled([contentProvider.delete(id), metaProvider.delete(id)]);
+    const left = ['its content', 'the item'].filter((_, i) => undone[i]!.status === 'rejected');
+    if (left.length === 0) return cause;
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    return new Error(`Item ${id} was not created: ${reason}. What was already written could not be deleted again: ${left.join(' and ')}.`, { cause });
+  }
+
+  /** The subset of `ids` that name a stored item, each once, in the given order. */
   async function existing(ids: string[]): Promise<string[]> {
     const { data } = await metaProvider.getList({});
     const stored = new Set(data.map(item => String(item[idField])));
-    return ids.filter(id => stored.has(id));
+    return [...new Set(ids)].filter(id => stored.has(id));
   }
 
   return {
@@ -123,19 +149,25 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
     },
 
     async create(data: Partial<T>): Promise<T> {
-      const { meta, content } = splitFields(data as Record<string, any>);
+      const { meta, content: given } = splitFields(data as Record<string, any>);
+      const content = contentToWrite(given);
       const created = await metaProvider.create(meta);
       const id = String(created[idField]);
 
       if (Object.keys(content).length > 0) {
-        await contentProvider.create({ ...content, [idField]: id });
+        try {
+          await contentProvider.create({ ...content, [idField]: id });
+        } catch (err) {
+          throw await takeBack(id, err);
+        }
       }
 
       return created as T;
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
-      const { meta, content } = splitFields(data as Record<string, any>);
+      const { meta, content: given } = splitFields(data as Record<string, any>);
+      const content = contentToWrite(given, id);
 
       let result: Record<string, any>;
       if (Object.keys(meta).length > 0) {
@@ -153,17 +185,21 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
       // Ids with no item are skipped (the DataProvider contract).
-      return Promise.all((await existing(ids)).map(id => this.update(id, data)));
+      const present = await existing(ids);
+      // Before any is written: a reference that belongs to one of the items is refused for the others.
+      const { content } = splitFields(data as Record<string, any>);
+      for (const id of present) contentToWrite(content, id);
+      return allDone(present.map(id => this.update(id, data)));
     },
 
     async delete(id: string): Promise<void> {
-      try { await contentProvider.delete(id); } catch { /* swallow */ }
+      await contentProvider.delete(id); // first: when it fails the item stays, and can be deleted again
       await metaProvider.delete(id);
     },
 
     async deleteMany(ids: string[]): Promise<void> {
       // Ids with no item are skipped (the DataProvider contract).
-      await Promise.all((await existing(ids)).map(id => this.delete(id)));
+      await allDone((await existing(ids)).map(id => this.delete(id)));
     },
 
     getCapabilities(): ProviderCapabilities {
@@ -183,7 +219,8 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
 
     async setContent(id: string, field: string, content: unknown): Promise<ContentRef> {
       if (!contentSet.has(field)) throw new Error(`'${field}' is not a content field`);
-      await contentProvider.update(id, { [field]: content });
+      await metaProvider.getOne(id); // no content for an item that does not exist: a later one with this id would get it
+      await contentProvider.update(id, contentToWrite({ [field]: content }, id));
       return toContentRef(id, field);
     },
   } as DataProvider<T>;

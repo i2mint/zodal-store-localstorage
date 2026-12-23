@@ -12,6 +12,7 @@
 
 import type { DataProvider, GetListParams, GetListResult } from '@zodal/store';
 import type { ProviderCapabilities } from '@zodal/store';
+import { contentToWrite } from './content-refs.js';
 
 export interface IndexedDBContentOptions {
   /** IndexedDB database name. Default: 'zodal-content'. */
@@ -48,23 +49,21 @@ function idbGet(db: IDBDatabase, storeName: string, key: string): Promise<unknow
   });
 }
 
-function idbPut(db: IDBDatabase, storeName: string, key: string, value: unknown): Promise<void> {
+/**
+ * Write in one transaction: all of it is kept, or none. Resolves when it is committed, not when the store
+ * has taken the requests: a full disk fails the commit.
+ */
+function idbWrite(db: IDBDatabase, storeName: string, write: (store: IDBObjectStore) => void): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    const req = store.put(value, key);
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error);
-  });
-}
-
-function idbDelete(db: IDBDatabase, storeName: string, key: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    const req = store.delete(key);
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error);
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+    try {
+      write(tx.objectStore(storeName));
+    } catch (err) {
+      reject(err); // a value that cannot be stored, for one: keep nothing of the others
+      tx.abort();
+    }
   });
 }
 
@@ -91,12 +90,47 @@ export function createIndexedDBContentProvider<T extends Record<string, any>>(
   let dbPromise: Promise<IDBDatabase> | null = null;
 
   function getDB(): Promise<IDBDatabase> {
-    if (!dbPromise) dbPromise = openDB(dbName, storeName);
+    if (!dbPromise) {
+      const opening = openDB(dbName, storeName);
+      dbPromise = opening;
+      opening.catch(() => forget(opening)); // the next call tries again
+    }
     return dbPromise;
+  }
+
+  function forget(connection: Promise<IDBDatabase>): void {
+    if (dbPromise === connection) dbPromise = null;
+  }
+
+  /** Run `use`; when the browser has closed the connection (phones do), once more on a new one. */
+  async function onDB<R>(use: (db: IDBDatabase) => Promise<R>): Promise<R> {
+    const connection = getDB();
+    try {
+      return await use(await connection);
+    } catch (err) {
+      if ((err as { name?: unknown } | null)?.name !== 'InvalidStateError') throw err;
+      forget(connection);
+      return use(await getDB());
+    }
   }
 
   function contentKey(id: string, field: string): string {
     return `${id}/${field}`;
+  }
+
+  /** Store the content fields among `data` (`isNew`: for a new item, which has no content of its own yet). */
+  async function putFields(id: string, data: Record<string, any>, isNew = false): Promise<void> {
+    const fields = Object.entries(fieldsToWrite(data, isNew ? undefined : id));
+    if (fields.length === 0) return;
+    await onDB((db) => idbWrite(db, storeName, (store) => {
+      for (const [field, value] of fields) store.put(value, contentKey(id, field));
+    }));
+  }
+
+  /** The content fields among `data` to store. Throws for a reference to other content. */
+  function fieldsToWrite(data: Record<string, any>, id?: string): Record<string, unknown> {
+    const given = Object.entries(data).filter(([key, value]) => contentSet.has(key) && value !== undefined);
+    return contentToWrite(Object.fromEntries(given), id);
   }
 
   return {
@@ -106,44 +140,34 @@ export function createIndexedDBContentProvider<T extends Record<string, any>>(
     },
 
     async getOne(id: string): Promise<T> {
-      const db = await getDB();
       const result: Record<string, any> = { [idField]: id };
       for (const field of contentFields) {
-        result[field] = await idbGet(db, storeName, contentKey(id, field));
+        result[field] = await onDB((db) => idbGet(db, storeName, contentKey(id, field)));
       }
       return result as T;
     },
 
     async create(data: Partial<T>): Promise<T> {
-      const db = await getDB();
       const id = String((data as any)[idField]);
-      for (const field of contentFields) {
-        if ((data as any)[field] !== undefined) {
-          await idbPut(db, storeName, contentKey(id, field), (data as any)[field]);
-        }
-      }
+      await putFields(id, data, true);
       return { [idField]: id } as T;
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
-      const db = await getDB();
-      for (const [key, value] of Object.entries(data)) {
-        if (contentSet.has(key) && value !== undefined) {
-          await idbPut(db, storeName, contentKey(id, key), value);
-        }
-      }
+      await putFields(id, data);
       return { [idField]: id } as T;
     },
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
+      for (const id of ids) fieldsToWrite(data, id); // before any is written
       return Promise.all(ids.map(id => this.update(id, data)));
     },
 
     async delete(id: string): Promise<void> {
-      const db = await getDB();
-      for (const field of contentFields) {
-        await idbDelete(db, storeName, contentKey(id, field));
-      }
+      if (contentFields.length === 0) return;
+      await onDB((db) => idbWrite(db, storeName, (store) => {
+        for (const field of contentFields) store.delete(contentKey(id, field));
+      }));
     },
 
     async deleteMany(ids: string[]): Promise<void> {
