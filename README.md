@@ -77,6 +77,14 @@ const tags = createIndexedDBProvider<Tag>({ dbName: 'app', storeName: 'tags', al
 
 IndexedDB creates object stores only when a database opens at a new version, so declare every store of a database (`allStores`) in each provider that opens it (a missing one bumps the version once). Writes resolve when their transaction commits; a failed write keeps nothing. The connection reopens after the browser closes it. Filter, search and sort run client-side (capabilities say so). Inject `indexedDB` (e.g. `fake-indexeddb`) in tests.
 
+## Content in IndexedDB (`createBrowserBifurcatedProvider`)
+
+Metadata goes to localStorage, content fields to IndexedDB. `getOne` gives a content field as a `ContentRef`, so an item that is read, changed and written back carries references. In a write (`create`, `update`, `updateMany`, `setContent`), the item's own reference means "unchanged" and is left out; any other reference rejects before anything is written: read the content first, and write that. `createIndexedDBBlobProvider` follows the same rule. Behind `createBifurcatedProvider` of `@zodal/store` up to 0.2, a refused reference in an `update` is dropped without a word: that provider passes over failures of its content provider. Earlier versions of this package stored the reference over the content.
+
+A failure of either store rejects. `create` then leaves no item; `delete` deletes the content first, and keeps the item when that fails, so the call can be repeated; a write that was done in part says so in its message, with the error behind it as `cause`; a content write resolves once IndexedDB has committed it, all fields of one call or none. `setContent` for an id with no item rejects with `NotFound`, and an `update` that changes the id is refused. Await one write to an item before the next: content written while the item is being deleted can stay behind.
+
+Content is kept per item id in one database, `zodal-content` by default: give each collection its own `dbName`, or two items with the same id in two collections share their content.
+
 ## A page with no build step
 
 `dist/zodal-store-localstorage.iife.js` is the `./lite` provider in one self-contained file (about 4.5 kB, 2 kB gzipped), defining the global `ZodalStoreLocalStorage`. Load it from a CDN, or have a page generator inline it, so a generated static page keeps the same storage seam as an app:
