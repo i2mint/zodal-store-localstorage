@@ -8,7 +8,7 @@ This package implements `DataProvider<T>` from `@zodal/store`, storing items as 
 
 - Client-side query through `applyQuery()` from `@zodal/store`
 - `create` with an existing id rejects; `upsert` overwrites
-- `createBrowserBifurcatedProvider` delegates listing to the localStorage provider; its bulk update/delete skip missing ids. It follows the rules of `createBifurcatedProvider` of `@zodal/store` 0.3 by itself, because the 0.2 versions this package accepts lack them: build it on that provider once 0.2 is no longer accepted
+- `createBrowserBifurcatedProvider` delegates listing to the localStorage provider; its bulk update/delete skip missing ids. It treats references and failures as `createBifurcatedProvider` of `@zodal/store` does from 0.3 on, with its own code, because the 0.2 versions this package accepts do not: build it on that provider once 0.2 is no longer accepted
 - Every write of content goes through `contentToWrite` (`src/content-refs.ts`), before anything is written: an item's own `ContentRef` is left out, any other is refused
 - `src/descriptor.ts` exports a provider descriptor per menu entry (`descriptor` = `localStorage`, `browserBifurcatedDescriptor` = `browserBifurcated`, `indexedDBDescriptor` = `indexedDB` (records), `indexedDBBlobDescriptor` = `indexedDBBlob`; the `./lite` entry has none (a descriptor would pull zod into the byte budget); `createIndexedDBContentProvider` has none, being the blob provider with other defaults), built with `defineProviderDescriptor` from `@zodal/store/descriptor`. `supports()` probes a real localStorage write / an `indexedDB` factory. Keep each options schema in step with its factory's options (validation strips undeclared keys); `create` imports the provider module lazily
 

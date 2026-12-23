@@ -103,12 +103,53 @@ describe('browser bifurcated provider: a failure of the content store', () => {
     expect(await p.getContent!('c', 'body')).toBe('fits');
   });
 
-  it('create says what it could not take back', async () => {
+  it('a failed create leaves content that is already under its id, which it did not write', async () => {
+    const p = await make();
+    // Another collection in the same database (the default one) has an item with this id.
+    const other = createBrowserBifurcatedProvider<any>({ storageKey: 'other', contentFields: ['body'] });
+    await expect(other.create({ id: 'a', body: () => 'not storable' })).rejects.toThrow();
+    expect(await other.getList({})).toEqual({ data: [], total: 0 });
+    failCommitOf('too big');
+    await expect(other.create({ id: 'a', body: 'too big' })).rejects.toThrow();
+    expect(await p.getContent!('a', 'body')).toBe('body of a');
+  });
+
+  it('a create, update or delete that was done in part says so', async () => {
     const p = await make();
     failCommitOf('too big');
-    failDeletes();
-    await expect(p.create({ id: 'c', title: 'C', body: 'too big' })).rejects.toThrow(/could not be deleted again: its content/);
+    await expect(p.update('a', { title: 'Changed', body: 'too big' })).rejects.toThrow(/content \(body\) was not updated, the other fields were/);
+    expect(await titles(p)).toEqual(['Changed', 'B']);
+
+    const setItem = Storage.prototype.setItem;
+    const failing = (when: (value: string) => boolean) =>
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+        if (key === 'docs' && when(value)) throw new Error('write refused');
+        return setItem.call(this, key, value);
+      });
+    const undoing = failing((value) => !value.includes('"C"'));
+    await expect(p.create({ id: 'c', title: 'C', body: 'too big' })).rejects.toThrow(/Item c was created without its content, and could not be deleted again/);
+    undoing.mockRestore();
+    failing(() => true);
+    await expect(p.delete('b')).rejects.toThrow(/Item b was not deleted, but any content it had was/);
+    await expect(p.delete('gone')).rejects.toMatchObject({ name: 'NotFound' });
+  });
+
+  it('refuses to change the id of an item, whose content would stay behind', async () => {
+    const p = await make();
+    await expect(p.update('a', { ...(await p.getOne('a')), id: 'c' })).rejects.toThrow(/Cannot change the id/);
+    await expect(p.updateMany(['a', 'b'], { id: 'a', title: 'Changed' })).rejects.toThrow(/Cannot change the id/);
     expect(await titles(p)).toEqual(['A', 'B']);
+  });
+
+  it('works with numeric ids and another id field', async () => {
+    const p = createBrowserBifurcatedProvider<any>({ storageKey: 'keyed', idField: 'key', contentFields: ['body'] });
+    await p.create({ key: 5, title: 'Five', body: 'body of 5' });
+    const item = (await p.getList({})).data[0];
+    await p.update(String(item.key), { ...item, title: 'Changed' });
+    expect(await titles(p)).toEqual(['Changed']);
+    expect(await p.getContent!('5', 'body')).toBe('body of 5');
+    await p.deleteMany(['5']);
+    expect(await p.getContent!('5', 'body')).toBeUndefined();
   });
 
   it('update and setContent reject when the content is not committed, and keep what was stored', async () => {

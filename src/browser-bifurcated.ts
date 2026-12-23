@@ -5,12 +5,14 @@
  *   - Metadata in localStorage (small, JSON, queryable by zodal)
  *   - Content in IndexedDB (larger binary objects, Blob/ArrayBuffer support)
  *
- * The two stores share no transaction, and a failure of either is never passed over: `create` takes back
- * what it wrote, and `delete` deletes the content first, so when that fails the item stays and the call
- * can be repeated. Content left behind would go to a later item with the same id.
+ * The two stores share no transaction, and a failure of either is never passed over. `create` takes the
+ * item back when its content fails. `delete` deletes the content first, so when that fails the item stays
+ * and the call can be repeated: content left behind would go to a later item with the same id. A write
+ * that was done in part says so.
  *
- * These are the rules of `createBifurcatedProvider` of `@zodal/store` 0.3. The 0.2 versions this package
- * accepts lack them, so it is not built on it yet.
+ * `createBifurcatedProvider` of `@zodal/store` treats content this way from 0.3 on. The 0.2 versions this
+ * package accepts do not, so it is not built on it yet. Unlike there, the answer to a write holds the
+ * metadata only, without references.
  *
  * @example
  * ```typescript
@@ -115,16 +117,33 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
     return { meta, content };
   }
 
+  /** The error of a write that was done in part: `message` says what, then why. It keeps the name of its cause. */
+  function halfDone(message: string, cause: unknown): Error {
+    const { name, message: reason } = cause instanceof Error ? cause : { name: 'Error', message: String(cause) };
+    return Object.assign(new Error(`${message}: ${reason}`, { cause }), { name });
+  }
+
   /**
-   * Undo a create whose content failed. Returns the error to throw: `cause`, or what could not be undone
-   * too. No item had this id (the metadata provider took the create), so content under it belongs to none.
+   * Undo a create whose content failed. Returns the error to throw. Only the item is deleted: a failed
+   * content write stored nothing, so content under this id is not of this call.
    */
   async function takeBack(id: string, cause: unknown): Promise<unknown> {
-    const undone = await Promise.allSettled([contentProvider.delete(id), metaProvider.delete(id)]);
-    const left = ['its content', 'the item'].filter((_, i) => undone[i]!.status === 'rejected');
-    if (left.length === 0) return cause;
-    const reason = cause instanceof Error ? cause.message : String(cause);
-    return new Error(`Item ${id} was not created: ${reason}. What was already written could not be deleted again: ${left.join(' and ')}.`, { cause });
+    try {
+      await metaProvider.delete(id);
+      return cause;
+    } catch {
+      return halfDone(`Item ${id} was created without its content, and could not be deleted again`, cause);
+    }
+  }
+
+  /** What a write to item `id` changes. Throws, before anything is written, for a reference to other content or another id. */
+  function changesTo(id: string, data: Record<string, any>): { meta: Record<string, any>; content: Record<string, any> } {
+    const { meta, content } = splitFields(data);
+    // Its content would stay under the old id.
+    if (meta[idField] != null && String(meta[idField]) !== String(id)) {
+      throw new Error(`Cannot change the ${idField} of item ${id} to ${meta[idField]}: create an item with the new ${idField} and delete this one`);
+    }
+    return { meta, content: contentToWrite(content, id) };
   }
 
   /** The subset of `ids` that name a stored item, each once, in the given order. */
@@ -166,18 +185,22 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
-      const { meta, content: given } = splitFields(data as Record<string, any>);
-      const content = contentToWrite(given, id);
+      const { meta, content } = changesTo(id, data);
+      const changesMeta = Object.keys(meta).length > 0;
 
       let result: Record<string, any>;
-      if (Object.keys(meta).length > 0) {
+      if (changesMeta) {
         result = await metaProvider.update(id, meta);
       } else {
         result = await metaProvider.getOne(id);
       }
 
       if (Object.keys(content).length > 0) {
-        await contentProvider.update(id, content);
+        try {
+          await contentProvider.update(id, content);
+        } catch (err) {
+          throw changesMeta ? halfDone(`Item ${id}: the content (${Object.keys(content).join(', ')}) was not updated, the other fields were`, err) : err;
+        }
       }
 
       return result as T;
@@ -187,14 +210,17 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
       // Ids with no item are skipped (the DataProvider contract).
       const present = await existing(ids);
       // Before any is written: a reference that belongs to one of the items is refused for the others.
-      const { content } = splitFields(data as Record<string, any>);
-      for (const id of present) contentToWrite(content, id);
+      for (const id of present) changesTo(id, data);
       return allDone(present.map(id => this.update(id, data)));
     },
 
     async delete(id: string): Promise<void> {
       await contentProvider.delete(id); // first: when it fails the item stays, and can be deleted again
-      await metaProvider.delete(id);
+      try {
+        await metaProvider.delete(id);
+      } catch (err) {
+        throw (err as { name?: unknown } | null)?.name === 'NotFound' ? err : halfDone(`Item ${id} was not deleted, but any content it had was`, err);
+      }
     },
 
     async deleteMany(ids: string[]): Promise<void> {
