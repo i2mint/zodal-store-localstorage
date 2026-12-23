@@ -10,7 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IDBDatabase, IDBFactory, IDBObjectStore } from 'fake-indexeddb';
 import { contentContract, type ContractRow } from '@zodal/store/testing';
-import { createBrowserBifurcatedProvider, createIndexedDBBlobProvider } from '../src/index.js';
+import { CorruptStorageError, createBrowserBifurcatedProvider, createIndexedDBBlobProvider } from '../src/index.js';
 
 beforeEach(() => {
   localStorage.clear();
@@ -114,6 +114,30 @@ describe('browser bifurcated provider: a failure of the content store', () => {
     expect(await p.getContent!('a', 'body')).toBe('body of a');
   });
 
+  it('a delete that finds no item, or cannot read the items, leaves the content', async () => {
+    const p = await make();
+    const other = createBrowserBifurcatedProvider<any>({ storageKey: 'other', contentFields: ['body'] });
+    await expect(other.delete('a')).rejects.toMatchObject({ name: 'NotFound' });
+    expect(await p.getContent!('a', 'body')).toBe('body of a');
+
+    const items = localStorage.getItem('docs')!;
+    localStorage.setItem('docs', 'not json');
+    await expect(p.delete('b')).rejects.toBeInstanceOf(CorruptStorageError);
+    localStorage.setItem('docs', items);
+    expect(await p.getContent!('b', 'body')).toBe('body of b');
+  });
+
+  it('a failed create whose item is already gone gives the reason of the failure', async () => {
+    const p = await make();
+    failCommitOf('too big');
+    const items = localStorage.getItem('docs')!;
+    const creating = p.create({ id: 'c', title: 'C', body: 'too big' });
+    const failure = creating.catch((error: Error) => error);
+    await vi.waitFor(() => expect(localStorage.getItem('docs')).toContain('"C"'));
+    localStorage.setItem('docs', items); // deleted in another tab
+    expect((await failure as Error).message).not.toMatch(/was created/);
+  });
+
   it('a create, update or delete that was done in part says so', async () => {
     const p = await make();
     failCommitOf('too big');
@@ -138,6 +162,10 @@ describe('browser bifurcated provider: a failure of the content store', () => {
     const p = await make();
     await expect(p.update('a', { ...(await p.getOne('a')), id: 'c' })).rejects.toThrow(/Cannot change the id/);
     await expect(p.updateMany(['a', 'b'], { id: 'a', title: 'Changed' })).rejects.toThrow(/Cannot change the id/);
+    await expect(p.update('a', { id: null, title: 'Changed' })).rejects.toThrow(/Cannot change the id/);
+    await expect(p.updateMany(['b'], { id: null, title: 'Changed' })).rejects.toThrow(/Cannot change the id/);
+    await expect(p.update('gone', { id: 'x' })).rejects.toMatchObject({ name: 'NotFound' });
+    await p.update('a', { id: undefined, title: 'A' });
     expect(await titles(p)).toEqual(['A', 'B']);
   });
 

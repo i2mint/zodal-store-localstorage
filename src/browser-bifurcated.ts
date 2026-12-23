@@ -117,10 +117,13 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
     return { meta, content };
   }
 
-  /** The error of a write that was done in part: `message` says what, then why. It keeps the name of its cause. */
+  const isNotFound = (error: unknown) => (error as { name?: unknown } | null)?.name === 'NotFound';
+  const reasonOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+  /** The error of a write that was done in part: `message` says what, then why. It keeps the name and fields of its cause. */
   function halfDone(message: string, cause: unknown): Error {
-    const { name, message: reason } = cause instanceof Error ? cause : { name: 'Error', message: String(cause) };
-    return Object.assign(new Error(`${message}: ${reason}`, { cause }), { name });
+    const { name } = cause instanceof Error ? cause : { name: 'Error' };
+    return Object.assign(new Error(`${message}: ${reasonOf(cause)}`, { cause }), cause instanceof Error ? { ...cause } : {}, { name });
   }
 
   /**
@@ -131,8 +134,9 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
     try {
       await metaProvider.delete(id);
       return cause;
-    } catch {
-      return halfDone(`Item ${id} was created without its content, and could not be deleted again`, cause);
+    } catch (err) {
+      if (isNotFound(err)) return cause; // already gone, deleted in another tab
+      return halfDone(`Item ${id} was created without its content, and could not be deleted again (${reasonOf(err)})`, cause);
     }
   }
 
@@ -140,7 +144,7 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
   function changesTo(id: string, data: Record<string, any>): { meta: Record<string, any>; content: Record<string, any> } {
     const { meta, content } = splitFields(data);
     // Its content would stay under the old id.
-    if (meta[idField] != null && String(meta[idField]) !== String(id)) {
+    if (idField in meta && String(meta[idField] ?? '') !== String(id)) {
       throw new Error(`Cannot change the ${idField} of item ${id} to ${meta[idField]}: create an item with the new ${idField} and delete this one`);
     }
     return { meta, content: contentToWrite(content, id) };
@@ -185,15 +189,10 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
+      const stored = await metaProvider.getOne(id); // a missing item is NotFound, whatever the data
       const { meta, content } = changesTo(id, data);
       const changesMeta = Object.keys(meta).length > 0;
-
-      let result: Record<string, any>;
-      if (changesMeta) {
-        result = await metaProvider.update(id, meta);
-      } else {
-        result = await metaProvider.getOne(id);
-      }
+      const result = changesMeta ? await metaProvider.update(id, meta) : stored;
 
       if (Object.keys(content).length > 0) {
         try {
@@ -215,11 +214,12 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
     },
 
     async delete(id: string): Promise<void> {
-      await contentProvider.delete(id); // first: when it fails the item stays, and can be deleted again
+      await metaProvider.getOne(id); // with no such item, or an unreadable store, the content is not this call's to delete
+      await contentProvider.delete(id); // before the item: when it fails the item stays, and can be deleted again
       try {
         await metaProvider.delete(id);
       } catch (err) {
-        throw (err as { name?: unknown } | null)?.name === 'NotFound' ? err : halfDone(`Item ${id} was not deleted, but any content it had was`, err);
+        throw isNotFound(err) ? err : halfDone(`Item ${id} was not deleted, but any content it had was`, err);
       }
     },
 
