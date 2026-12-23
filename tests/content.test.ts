@@ -178,6 +178,10 @@ describe('browser bifurcated provider: a failure of the content store', () => {
     expect(error.cause).toBe(wrapped); // not what is behind it
     second.mockRestore();
 
+    const third = refuse({ message: 'plain', code: 7 } as never); // an object whose message is a field like the others
+    expect(await failure(p.delete('a'))).toMatchObject({ message: 'Item a was not deleted, but any content it had was: plain', code: 7 });
+    third.mockRestore();
+
     failCommitOf('too big');
     const setItem = Storage.prototype.setItem;
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {

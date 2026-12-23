@@ -124,13 +124,13 @@ export function createBrowserBifurcatedProvider<T extends Record<string, any>>(
 
   /**
    * The error of a write that was done in part: `message` says what, then why. It keeps the name, the `code` (not a
-   * field of its own in a `DOMException`) and the fields of its cause.
+   * field of its own in a `DOMException`) and the own fields of its cause; all the rest is on `cause`.
    */
   function halfDone(message: string, cause: unknown): Error {
     const error = new Error(`${message}: ${reasonOf(cause)}`, { cause });
     if (!isErrorLike(cause)) return error;
     const { name = 'Error', code } = cause;
-    return Object.assign(error, cause, code === undefined ? {} : { code }, { name, cause }); // last: the cause may have a cause
+    return Object.assign(error, cause, code === undefined ? {} : { code }, { name, message: error.message, cause }); // last: the cause may have these as fields
   }
 
   /**
